@@ -1,6 +1,14 @@
 #include "mocap/qualisys_ros2.hpp"
 
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
 #include <cctype>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 
@@ -25,6 +33,33 @@ std::string to_topic_name(const std::string& body_name)
     out.insert(0, "_");
   }
   return out;
+}
+// The SDK's connect() blocks until the kernel gives up (minutes) when the server does not answer,
+// which also holds up shutdown. Check that the port accepts a TCP connection first, with a timeout.
+// Returns true for a hostname (not an IP): the SDK resolves and connects those itself.
+bool tcp_reachable(const std::string& ip, int port, int timeout_ms)
+{
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_port = htons(static_cast<uint16_t>(port));
+  if (inet_pton(AF_INET, ip.c_str(), &addr.sin_addr) != 1) {
+    return true;
+  }
+  const int fd = socket(AF_INET, SOCK_STREAM, 0);
+  if (fd < 0) {
+    return true;
+  }
+  fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
+  bool ok = ::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0;
+  if (!ok && errno == EINPROGRESS) {
+    pollfd pfd{fd, POLLOUT, 0};
+    int err = 0;
+    socklen_t len = sizeof(err);
+    ok = poll(&pfd, 1, timeout_ms) == 1 && getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &len) == 0 &&
+         err == 0;
+  }
+  close(fd);
+  return ok;
 }
 }  // namespace
 
@@ -56,6 +91,13 @@ QualisysNode::~QualisysNode()
 
 bool QualisysNode::connect()
 {
+  if (!tcp_reachable(serverIP, basePort, 1000)) {
+    RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 10000,
+                         "QTM not reachable at %s:%d (is QTM running, RT server on?), retrying...",
+                         serverIP.c_str(), basePort);
+    return false;
+  }
+
   const std::string transport = udpPort > 0 ? "UDP port " + std::to_string(udpPort) : "TCP";
   RCLCPP_INFO(get_logger(), "Connecting to QTM at %s:%d (frames over %s)...", serverIP.c_str(),
               basePort, transport.c_str());
